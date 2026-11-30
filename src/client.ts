@@ -96,7 +96,9 @@ function retryDelay(value: string | null) {
   return Number.isNaN(date) ? 500 : Math.max(0, date - Date.now());
 }
 
-async function readJson(response: Response, signal: AbortSignal): Promise<RecordValue | undefined> {
+const TOO_LARGE = Symbol("response too large");
+
+async function readJson(response: Response, signal: AbortSignal): Promise<RecordValue | typeof TOO_LARGE | undefined> {
   if (!response.body) return;
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -111,7 +113,7 @@ async function readJson(response: Response, signal: AbortSignal): Promise<Record
       signal.throwIfAborted();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > MAX_BODY_BYTES) return;
+      if (bytes > MAX_BODY_BYTES) return TOO_LARGE;
       chunks.push(decoder.decode(value, { stream: true }));
     }
     chunks.push(decoder.decode());
@@ -145,7 +147,7 @@ export function describeError(error: ExaError) {
   return `${error.message}${error.requestId ? ` Request ID: ${error.requestId}.` : ""}`;
 }
 
-export async function withExa<T>(agentDir: string, timeoutMs: number, caller: AbortSignal | undefined, run: (client: ExaClient) => Promise<T>) {
+export async function withExa<T>(agentDir: string, timeoutMs: number, caller: AbortSignal | undefined, run: (client: ExaClient, signal: AbortSignal) => Promise<T>) {
   const deadline = new AbortController();
   const end = performance.now() + timeoutMs;
   const timer = setTimeout(() => deadline.abort(), timeoutMs);
@@ -171,7 +173,7 @@ export async function withExa<T>(agentDir: string, timeoutMs: number, caller: Ab
         for (let attempt = 0; ; attempt++) {
           await acquire(signal);
           let status: number;
-          let json: RecordValue | undefined;
+          let json: RecordValue | typeof TOO_LARGE | undefined;
           let retryAfter: string | null;
           try {
             signal.throwIfAborted();
@@ -198,6 +200,12 @@ export async function withExa<T>(agentDir: string, timeoutMs: number, caller: Ab
           } finally {
             release();
           }
+          if (json === TOO_LARGE) {
+            if (status >= 200 && status < 300) {
+              throw new ExaError("response_too_large", "Exa response exceeded the local 2 MiB safety limit; no evidence from this response was retained.", undefined, requestId);
+            }
+            json = undefined;
+          }
           requestId = safeId(json?.requestId) ?? requestId;
           if (status >= 200 && status < 300) {
             if (!json) throw malformed(requestId);
@@ -213,7 +221,7 @@ export async function withExa<T>(agentDir: string, timeoutMs: number, caller: Ab
       } catch (error) {
         throw failure(error, requestId);
       }
-    } });
+    } }, signal);
   } catch (error) {
     // Keep an already sanitized error, including any request ID from the HTTP boundary.
     throw error instanceof ExaError ? error : failure(error);
