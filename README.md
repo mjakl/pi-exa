@@ -1,82 +1,39 @@
-# Pi Exa
+# pi-exa
 
-Web search, fetching, and deep research for your Pi Agent. Powered by [Exa](https://exa.ai).
-
-**No API key needed** for web search and fetch. Works out of the box, install the extension and your agent can start using Exa search and fetch.
-
-https://github.com/user-attachments/assets/8bc51126-f212-4ad7-813b-705197a972e8
-
-## Why Exa for your Agent
-
-- Free - 1000 requests/month for web search and fetch, via the [Exa MCP server](https://github.com/exa-labs/exa-mcp-server)
-- Semantic search - understands intent, not just keyword searches
-- LLM-friendly results - Exa returns clean snippets instead of dumping entire sites that nuke your context window (through [Exa Highlights](https://exa.ai/blog/highlights-for-agents))
-- Get what you want - Your agent can make sense of Exa's search options and filters to get you narrowed results
+Three keyed [Exa](https://exa.ai/) tools for [Pi](https://pi.dev/): find sources, read selected pages, and synthesize evidence. The extension runs from TypeScript with no runtime dependencies beyond Pi.
 
 ## Install
 
-```
-pi install npm:pi-exa
-```
+Requires Pi 1.x and Node.js 22.19 or newer. Tested on Pi 1.0.0 and 1.7.0.
 
-**Optional**: Exa API key for the deep search tool. To register your key:
-
-```
-pi /exa-login
+```sh
+pi install git:github.com/mjakl/pi-exa
 ```
 
-## Features
+Set `EXA_API_KEY` in the environment, or put this line in `~/.pi/agent/extensions/pi-exa.env` (under the configured agent directory if different):
 
-### MCP
+```dotenv
+EXA_API_KEY=your-key-here
+```
 
-- Use web search and content fetching with **no API key required**
-- Lazy-loaded Exa MCP server that only connects on first tool call
-- Cached MCP tool schemas, Pi registers MCP tools during startup without connecting to the MCP server
-- Toggle paid Exa MCP usage with `/exa-mcp-use-api-key on|off`
+Keep the file private (`chmod 600 ~/.pi/agent/extensions/pi-exa.env`). A nonempty environment variable takes precedence. The extension only reads the key, on demand; it does not read Pi's `auth.json`, migrate older files, or check credentials at startup. Get a key from the [Exa dashboard](https://dashboard.exa.ai/).
 
-### Advanced Web Search
+## Tools
 
-- Let your agent use every Exa search filter
-- Disabled by default to save context (~1200 tokens)
-- Enable or disable with `/exa-advanced-search on|off`
+| Tool | Use it for | Limits |
+| --- | --- | --- |
+| `pi_exa_search` | Find sources with relevant excerpts in the same response. Provide distinct natural-language queries and an `objective` explaining what the larger task needs, not a restatement of a query. Refine weak results or fetch only selected hits. | 1–4 queries, 4 results per query by default (up to 10). `auto` by default, or faster index-only `lite`. Supports category (including `publication`), domain include/exclude lists, and ISO 8601 publication dates. `company` and `people` reject date filters; `people` also rejects `excludeDomains`. |
+| `pi_exa_fetch` | Read known URLs. Use `focus` for excerpts answering a question; omit it for bounded page text. A focus miss never falls back to full text. | Up to 7 HTTP(S) URLs in one request. Reports per-URL successes, failures, and missing evidence separately. |
+| `pi_exa_deep_research` | Ask a complex question that needs multi-source synthesis. Returns Exa’s conclusion, supplied field-level links and confidence, and separately labeled retrieved evidence. | One `deep` request (or `deep-lite`), with up to 3 optional seed queries. Slower and potentially more costly than search. |
 
-### Deep Search
+Search (`auto` only) and fetch accept integer `maxAgeHours` from `-1` to `720`: `-1` uses cache only, `0` requests a live attempt. If a live fetch fails, Exa can fall back to older cached content. This option does not filter publication dates or guarantee freshness.
 
-- Give your agent access to Deep Search via the Exa API, with `deep-lite`, `deep`, and `deep-reasoning` modes
-- Requires an Exa API key via `/exa-login` or `EXA_API_KEY` env var
-- Enable or disable with `/exa-deep-search on|off`
+Across tools, at most three HTTP requests are in flight. Search and fetch share a 30-second limit per call; deep has 120 seconds. These limits include queueing, response reads, and backoff. Only a confirmed `429` or documented pre-processing overload may be retried once, honoring `Retry-After` within the deadline. Local cancellation or timeout does **not** guarantee that Exa stopped processing or will not bill a request.
 
-## Docs
+The full text result, including qualifications and omission notices, is capped at 8,000 characters for search, 16,000 for fetch, and 12,000 for deep. Set `PI_EXA_SEARCH_CHARS`, `PI_EXA_FETCH_CHARS`, or `PI_EXA_DEEP_CHARS` to override (integer 1,024–64,000).
 
-### Commands
+## Development
 
-| command                        | description                                                                                                                        |
-| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `/exa-enable`                  | Enables the pi-exa extension and restores its available tools                                                                       |
-| `/exa-disable`                 | Disables the pi-exa extension and hides all Exa tools from the agent                                                                |
-| `/exa-login`                   | Writes your Exa API key to `.pi/agents/auth.json`                                                                                  |
-| `/exa-logout`                  | Removes your API key from `.pi/agents/auth.json`                                                                                   |
-| `/exa-status`                  | Shows the Pi Exa extension status                                                                                                  |
-| `/exa-advanced-search on\|off` | Toggles the advanced Exa web search tool                                                                                           |
-| `/exa-deep-search on\|off`     | Toggles the Exa deep search tool. Requires an Exa API key                                                                          |
-| `/exa-mcp-use-api-key on\|off` | Toggles use of your API key for Exa MCP server. You will be billed. Only use when you've reached your rate limit for free requests |
+`npm ci --ignore-scripts`, `npm run check`, `npm test`, and `npm run smoke`. Tests mock HTTP. The smoke check loads packaged source in a fresh Pi context without network calls or a model. CI checks the current and minimum tested Pi versions.
 
-### Tools
-
-Enabled while pi-exa is enabled:
-
-| name             | interface                                             | description                       |
-| ---------------- | ----------------------------------------------------- | --------------------------------- |
-| `web_search_exa` | [Exa MCP](https://github.com/exa-labs/exa-mcp-server) | General web search                |
-| `web_fetch_exa`  | [Exa MCP](https://github.com/exa-labs/exa-mcp-server) | Get content of a specific webpage |
-
-Toggle to enable/disable while pi-exa is enabled. Preferences persist across sessions:
-
-| name                      | interface                                                 | description                                                                                                                              |
-| ------------------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `web_search_advanced_exa` | [Exa MCP](https://github.com/exa-labs/exa-mcp-server)     | `web_search_exa` but with all filter parameters available (~1200 tokens to load into context)                                            |
-| `deep_search_exa`         | [Exa API](https://exa.ai/docs/reference/search-api-guide) | For multi-step research or when answer requires synthesis from multiple sources. Disabled automatically when no Exa API key is available |
-
-## Bugs and suggestions
-
-Open an issue!
+Forked from [junnjiee/pi-exa](https://github.com/junnjiee/pi-exa). See [LICENSE](LICENSE).

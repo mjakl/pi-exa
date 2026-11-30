@@ -1,0 +1,41 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Pi ${{ matrix.pi }} / Node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pi: 1.7.0
+            node: 24
+          - pi: 1.0.0
+            node: 22.19.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run check
+      - run: npm test
+      - name: Load on locked Pi
+        if: matrix.pi == '1.7.0'
+        run: npm run smoke
+      - name: Load on Pi 1.0.0
+        if: matrix.pi == '1.0.0'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pi-host" --ignore-scripts --no-audit --no-fund "@earendil-works/pi-coding-agent@$PI_VERSION"
+          npm run smoke -- "$RUNNER_TEMP/pi-host"
+        env:
+          PI_VERSION: ${{ matrix.pi }}

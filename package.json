@@ -1,57 +1,31 @@
 {
-  "name": "pi-exa",
-  "version": "0.6.1",
-  "description": "Web search, deep research and fetch content tools for Pi Agent, powered by Exa.",
-  "author": "junnjiee",
+  "name": "@mjakl/pi-exa",
+  "version": "0.7.0",
+  "private": true,
+  "description": "Keyed Exa search, page reading, and cited research for Pi.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/junnjiee/pi-exa.git"
+    "url": "git+https://github.com/mjakl/pi-exa.git"
   },
-  "bugs": {
-    "url": "https://github.com/junnjiee/pi-exa/issues"
-  },
-  "homepage": "https://github.com/junnjiee/pi-exa#readme",
+  "bugs": { "url": "https://github.com/mjakl/pi-exa/issues" },
+  "homepage": "https://github.com/mjakl/pi-exa#readme",
   "type": "module",
-  "keywords": [
-    "pi-package",
-    "pi-extension",
-    "pi-exa",
-    "web-search",
-    "deep-search",
-    "neural-search",
-    "exa"
-  ],
-  "files": [
-    "src"
-  ],
+  "engines": { "node": ">=22.19.0" },
   "scripts": {
-    "clean": "rm -rf node_modules",
-    "build": "echo 'nothing to build (pi uses jiti)'",
     "check": "tsc --noEmit",
-    "watch": "tsc --noEmit --watch"
+    "test": "node --test test/*.test.ts",
+    "smoke": "node test/load.ts"
   },
-  "pi": {
-    "extensions": [
-      "./src/index.ts"
-    ]
-  },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0",
-    "exa-js": "^2.12.1"
-  },
+  "pi": { "extensions": ["./src/index.ts"] },
   "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": ">=0.80.8",
-    "@earendil-works/pi-tui": "*",
+    "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "^0.80.8",
-    "@earendil-works/pi-coding-agent": "^0.80.8",
-    "@earendil-works/pi-tui": "^0.80.8",
-    "tsx": "^4.21.0",
-    "typebox": "latest",
-    "typescript": "^5.7.0"
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@types/node": "22.20.7",
+    "typebox": "1.3.27",
+    "typescript": "7.0.2"
   }
 }
