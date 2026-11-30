@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtempSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -41,7 +42,17 @@ function setup(t: TestContext, respond: (call: Call) => Response | Promise<Respo
     assert.equal(init.method, "POST");
     return respond(call);
   });
-  register({ registerTool(tool: Definition) { definitions.set(tool.name, tool); } } as ExtensionAPI);
+  const temp = mkdtempSync(join(tmpdir(), "pi-exa-test-"));
+  env(t, "TMPDIR", temp);
+  let close!: () => Promise<void>;
+  register({
+    registerTool(tool: Definition) { definitions.set(tool.name, tool); },
+    on(event: string, handler: typeof close) { if (event === "session_shutdown") close = handler; },
+  } as ExtensionAPI);
+  t.after(async () => {
+    await close?.();
+    await rm(temp, { force: true, recursive: true });
+  });
   assert.equal(calls.length, 0, "registration must not probe Exa");
   async function run(name: string, args: object, signal?: AbortSignal) {
     const tool = definitions.get(name);
@@ -50,7 +61,7 @@ function setup(t: TestContext, respond: (call: Call) => Response | Promise<Respo
     const text = result.content.map((item) => item.type === "text" ? item.text : "").join("\n");
     return { text, isError: result.isError, issues: (result.details as { errors?: { code: string; requestId?: string; index?: number }[] } | undefined)?.errors };
   }
-  return { calls, definitions, run };
+  return { calls, definitions, run, temp, close };
 }
 
 test("registers only search and fetch with compact definitions", (t) => {
@@ -74,10 +85,11 @@ test("search uses objective, nested highlights and filters; deduplicates and ran
   first.resolve(json({ results: [page("shared#one", "Common excerpt", "First angle"), page("third", "Other study")], notices: [{ code: "RESTRICTIONS_RELAXED", path: "/query", message: "Some restrictions relaxed." }], warnings: [{ code: "EXAMPLE_WARNING", message: "Check filter use." }] }));
   const { text, isError } = await result;
   assert.equal(isError, false);
-  assert.deepEqual(calls.map((call) => call.body), ["Battery test data", "Cold-weather field trials"].map((query) => ({ ...filters, query, objective, type: "auto", numResults: 4, contents: { highlights: { maxCharacters: 1000 }, maxAgeHours: 12 } })));
+  assert.deepEqual(calls.map((call) => call.body), ["Battery test data", "Cold-weather field trials"].map((query) => ({ ...filters, query, objective, type: "auto", numResults: 4, contents: { highlights: true, maxAgeHours: 12 } })));
   assert.match(text, /Q1[^]*Battery test data[^]*Q2[^]*Cold-weather field trials/);
   assert.match(text, /shared#one[^]*\[Q1, Q2\] Common excerpt[^]*\[Q1\] First angle[^]*\[Q2\] Second angle[^]*\/second[^]*\/third/);
-  assert.equal(text.match(/example\.test\/shared/g)?.length, 1);
+  assert.match(text, /\[Q2\] Also returned as: https:\/\/example\.test\/shared\n/);
+  assert.deepEqual([...text.matchAll(/^Source (\d+):/gm)].map(([, id]) => id), ["1", "2", "3"]);
   assert.match(text, /Q1 Notice.*Some restrictions relaxed/);
   assert.match(text, /Q1 Warning.*Check filter use/);
   assert.match(text, /freshness is not guaranteed/);
@@ -101,7 +113,7 @@ test("invalid search combinations and URL ranges fail locally; lite never sends 
   assert.equal(calls.length, 0);
   await run(SEARCH, { ...simple, type: "lite" });
   assert.equal(calls[0].body.type, "lite");
-  assert.deepEqual(calls[0].body.contents, { highlights: { maxCharacters: 1000 } });
+  assert.deepEqual(calls[0].body.contents, { highlights: true });
 });
 
 test("successful queries survive partial failure with input attribution and sanitized request ID", async (t) => {
@@ -131,28 +143,108 @@ test("fetch uses one bounded batch; reconciles reordered mixed statuses without 
   assert.deepEqual(result.issues?.map(({ index, code, requestId }) => [index, code, requestId]), [[2, "fetch_failed", "contents-42"], [4, "missing_result", "contents-42"]]);
   assert.doesNotMatch(result.text, /UNREQUESTED FULL TEXT/);
   const full = await run(FETCH, { urls: [urls[0]], maxAgeHours: -1 });
-  assert.deepEqual(calls[1].body, { urls: [urls[0]], text: { maxCharacters: 5500 }, maxAgeHours: -1 });
+  assert.deepEqual(calls[1].body, { urls: [urls[0]], text: true, maxAgeHours: -1 });
   assert.match(full.text, /cached content only[^]*Requested page text/);
 });
 
-test("total text budgets include notices, use leftover room and preserve complete links and truncation markers", async (t) => {
-  const payload = "Long evidence. ".repeat(2200);
-  const { run } = setup(t, ({ body }) => json({
-    results: [body.urls ? { ...page("linked"), text: payload } : page("linked", payload)],
-    notices: [{ code: "QUALIFIED", message: `Scope limited. ${payload}` }],
-  }));
-  for (const [tool, args, suffix, defaultBudget] of [[SEARCH, simple, "SEARCH", 8000], [FETCH, { urls: ["https://example.test/linked"] }, "FETCH", 16000]] as const) {
-    const key = `PI_EXA_${suffix}_CHARS`;
-    env(t, key);
-    for (const limit of [defaultBudget, 1024]) {
-      if (limit === 1024) process.env[key] = "1024";
-      const { text } = await run(tool, args);
-      assert.ok(text.length <= limit, `${tool}: ${text.length} > ${limit}`);
-      assert.match(text, /https:\/\/example\.test\/linked\n/);
-      assert.match(text, /QUALIFIED.*Scope limited/);
-      assert.match(text, /\[truncated\]/);
+function overflowPath(text: string) {
+  const header = text.split("\n")[0];
+  const match = /^PARTIAL PREVIEW — more data exists: (\d+)\/(\d+) report characters shown\. File: (.+)\. Use Pi read\(offset=start, limit=end−start\+1\) without another Exa request\.$/.exec(header);
+  assert.ok(match, header);
+  assert.ok(Number(match[1]) < Number(match[2]));
+  return JSON.parse(match[3]) as string;
+}
+
+function rangeLines(file: string, start: string, end: string) {
+  const rows = file.split("\n");
+  assert.ok(Number(start) >= 1 && Number(end) <= rows.length && Number(start) <= Number(end));
+  return rows.slice(Number(start) - 1, Number(end)).join("\n");
+}
+
+test("complete evidence fits at the exact cap without creating temp files; the notice counts toward the cap", async (t) => {
+  const tail = "boundary — final caveat";
+  const { run, temp } = setup(t, () => json({ results: [page("exact", `${"A line of evidence.\n".repeat(60)}${tail}`)] }));
+  env(t, "PI_EXA_SEARCH_CHARS", "64000");
+  const first = await run(SEARCH, simple);
+  assert.match(first.text, /^COMPLETE EVIDENCE/);
+  assert.ok(first.text.endsWith(tail));
+  process.env.PI_EXA_SEARCH_CHARS = String(first.text.length);
+  assert.equal((await run(SEARCH, simple)).text, first.text);
+  assert.deepEqual(await readdir(temp), [], "exactly fitting evidence must not touch storage");
+  process.env.PI_EXA_SEARCH_CHARS = String(first.text.length - 1);
+  const clipped = await run(SEARCH, simple);
+  assert.ok(clipped.text.length <= first.text.length - 1);
+  assert.ok((await readFile(overflowPath(clipped.text), "utf8")).endsWith(tail));
+});
+
+test("search overflow keeps all deduped passages, per-query qualifications and the last of many sources", async (t) => {
+  const passage = "Measured under controlled conditions. ".repeat(120);
+  const warning = "Limits on applicability. ".repeat(500) + "Final warning: not generalizable.";
+  const { calls, run } = setup(t, ({ body }) => {
+    const q = Number(String(body.query).at(-1));
+    return json({
+      results: [{ ...page(`shared#angle${q}`, "Identical passage", `${passage}Distinct late caveat for Q${q}.`), title: `Title for angle ${q}` },
+        ...Array.from({ length: 9 }, (_, i) => page(`q${q}-${i}`, `Q${q} source ${i} ${passage}`))],
+      warnings: [{ code: "SCOPE", path: "/contents", message: `${warning} Q${q}` }],
+    });
+  });
+  const args = { queries: ["angle 1", "angle 2", "angle 3", "angle 4"], objective, numResults: 10 };
+  env(t, "PI_EXA_SEARCH_CHARS");
+  const normal = await run(SEARCH, args);
+  assert.ok(normal.text.length <= 8000);
+  overflowPath(normal.text);
+  process.env.PI_EXA_SEARCH_CHARS = "1024";
+  const result = await run(SEARCH, args);
+  assert.ok(result.text.length <= 1024);
+  assert.match(result.text, /Q1 Warning \(SCOPE \/contents\): Limits on applicability/);
+  const file = await readFile(overflowPath(result.text), "utf8");
+  const [, from, to] = /full index: lines (\d+)–(\d+)/.exec(result.text)!;
+  const rows = rangeLines(file, from, to).split("\n");
+  assert.equal(rows.length, 37);
+  for (const [i, row] of rows.entries()) {
+    const [, n, start, end] = /^Source (\d+) lines (\d+)–(\d+)/.exec(row)!;
+    assert.equal(Number(n), i + 1);
+    const source = rangeLines(file, start, end);
+    assert.match(source, new RegExp(`^Source ${n}:`));
+    assert.ok(!source.includes(`\nSource ${Number(n) + 1}:`));
+    if (i === 0) {
+      assert.match(source, /\[Q1, Q2, Q3, Q4\] Identical passage/);
+      for (let q = 1; q <= 4; q++) assert.match(source, new RegExp(`Title for angle ${q}[^]*Distinct late caveat for Q${q}`));
     }
+    if (i === 36) assert.match(source, /Q4 source 8/);
   }
+  assert.match(file, /Final warning: not generalizable\. Q4/);
+  assert.equal(calls.length, 8, "one request per query, none for saving or reading");
+});
+
+test("fetch overflow keeps full returned text, late sections, source provenance and mixed outcomes", async (t) => {
+  const urls = ["https://example.test/paper", "https://example.test/crawl-failed", "https://example.test/missing"];
+  const code = "    schedule = [1, 2, 4]\n\tstep()";
+  const tail = "The warmup lasted 2,000 steps. Not tested on children.";
+  const wide = "📚".repeat(9400);
+  const paper = `# Introduction\n${"Opening evidence.\n".repeat(100)}\n\`\`\`md\n# Not a section\n\`\`\`\n\n## Details\n${wide}\n\n## Schedule and caveats\n${code}\n${tail}`;
+  const { run, calls } = setup(t, () => json({
+    requestId: "batch-1",
+    results: [{ id: urls[0], url: "https://example.test/resolved", title: "A paper", text: paper },
+      { url: urls[0], title: "Another version", text: "Distinct returned full text" },
+      { url: urls[1], text: "Returned despite failure" }, { url: "https://example.test/unmatched", text: "Unmatched evidence" }],
+    statuses: [{ id: urls[0], status: "success", source: "cached" }, { id: urls[1], status: "error", error: { tag: "CRAWL_NOT_FOUND", httpStatusCode: 404 } }],
+    notices: [{ message: "Partial crawl; verify applicability." }], warnings: [{ message: `Do not quote the credential ${KEY}.` }],
+  }));
+  env(t, "PI_EXA_FETCH_CHARS");
+  const { text, issues } = await run(FETCH, { urls });
+  assert.ok(text.length <= 16000);
+  const path = overflowPath(text);
+  assert.deepEqual(issues?.map(({ index, code }) => [index, code]), [[2, "fetch_failed"], [3, "missing_result"]]);
+  const file = await readFile(path, "utf8");
+  const [, start, end] = /Source 1 § lines (\d+)–(\d+) — Schedule and caveats/.exec(text)!;
+  assert.equal(rangeLines(file, start, end), `## Schedule and caveats\n${code}\n${tail}`);
+  assert.doesNotMatch(file, /§ lines .*Not a section|�/);
+  assert.ok(file.replaceAll("↩\n", "").includes(paper), "wrapping and UTF-8 preserve the full paper");
+  assert.match(file, /cached[^]*CRAWL_NOT_FOUND[^]*no matching result\/status[^]*batch-1[^]*Partial crawl; verify applicability[^]*credential \[redacted\]/);
+  assert.match(file, /Returned URL: https:\/\/example\.test\/resolved[^]*Another version[^]*Distinct returned full text[^]*Returned despite failure[^]*Unmatched returned result[^]*Unmatched evidence/);
+  assert.ok(!file.includes(KEY));
+  assert.deepEqual(calls.map(({ body }) => body), [{ urls, text: true }]);
 });
 
 test("small budgets retain every query label and URL outcome even when entries must be omitted", async (t) => {
@@ -170,8 +262,81 @@ test("small budgets retain every query label and URL outcome even when entries m
   assert.equal(fetched.isError, true);
   assert.ok(fetched.text.length <= 1024);
   assert.match(fetched.text, /7: failed CRAWL_LIVECRAWL_TIMEOUT \(408\)[^]*request-1/);
-  assert.match(fetched.text, /7 entries omitted/);
-  assert.doesNotMatch(fetched.text, /https:\/\/example.test/);
+  const file = await readFile(overflowPath(fetched.text), "utf8");
+  assert.ok(file.replaceAll("↩\n", "").includes(`Source 7: ${urls[6]}\n`));
+  assert.doesNotMatch(fetched.text, /Source 7: https:\/\/example\.test\/6\//);
+});
+
+test("focused overflow stores only returned highlights, including explicit focus misses", async (t) => {
+  const urls = ["https://example.test/one", "https://example.test/two"];
+  const { run, calls } = setup(t, () => json({ results: [
+    { url: urls[0], highlights: ["Relevant excerpt. ".repeat(1100) + "Late focused passage.", "A distinct focused caveat."], text: "NOT REQUESTED A" },
+    { url: urls[1], text: "NOT REQUESTED B" },
+  ] }));
+  env(t, "PI_EXA_FETCH_CHARS", "1024");
+  const { text } = await run(FETCH, { urls, focus: "Was the result replicated?" });
+  assert.ok(text.length <= 1024);
+  assert.match(text, /2: no focus evidence/);
+  const file = await readFile(overflowPath(text), "utf8");
+  assert.match(file.replaceAll("↩\n", ""), /Focused highlights[^]*Late focused passage\.\n— A distinct focused caveat\.\n\nSource 2:[^]*no focus evidence/);
+  assert.doesNotMatch(text + file, /NOT REQUESTED/);
+  assert.deepEqual(calls.map(({ body }) => body), [{ urls, highlights: { query: "Was the result replicated?" } }]);
+});
+
+test("overflow is private, survives other calls, reaps expired leftovers and is released on shutdown", async (t) => {
+  const { run, close, temp } = setup(t, () => json({ results: [page("private", "Long private evidence. ".repeat(900))] }));
+  env(t, "PI_EXA_SEARCH_CHARS", "1024");
+  const first = overflowPath((await run(SEARCH, simple)).text);
+  const dir = dirname(first);
+  const root = dirname(dir);
+  assert.deepEqual((await Promise.all([root, dir, first].map((path) => stat(path)))).map(({ mode }) => mode & 0o777), [0o700, 0o700, 0o600]);
+  const stale = await mkdtemp(join(root, "report-"));
+  await writeFile(join(stale, "evidence.md"), "old evidence", { mode: 0o600 });
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000);
+  await utimes(stale, old, old);
+  const unrelated = join(temp, "unrelated.md");
+  await writeFile(unrelated, "retain me");
+  const symlinkDir = join(root, "report-LinkMe");
+  await symlink(temp, symlinkDir);
+  const [second, third] = await Promise.all([run(SEARCH, simple), run(SEARCH, simple)]);
+  const secondPath = overflowPath(second.text);
+  const thirdPath = overflowPath(third.text);
+  assert.equal(new Set([first, secondPath, thirdPath]).size, 3);
+  assert.equal(await readFile(first, "utf8").then((s) => s.includes("Long private evidence.")), true);
+  await assert.rejects(stat(stale), { code: "ENOENT" });
+  await close();
+  for (const path of [first, secondPath, thirdPath]) await assert.rejects(stat(path), { code: "ENOENT" });
+  assert.deepEqual(await readdir(root), ["report-LinkMe"]);
+  assert.equal(await readFile(unrelated, "utf8"), "retain me");
+});
+
+test("an unusable temp location returns bounded unsaved partial evidence, without raw filesystem errors or a path", async (t) => {
+  const { calls, run, temp } = setup(t, () => json({ results: [page("one", "Evidence. ".repeat(2500))] }));
+  const unusable = join(temp, "private-blocking-file");
+  await writeFile(unusable, "untouched");
+  process.env.TMPDIR = unusable;
+  env(t, "PI_EXA_SEARCH_CHARS", "1024");
+  const result = await run(SEARCH, simple);
+  assert.ok(result.text.length <= 1024);
+  assert.match(result.text, /^PARTIAL PREVIEW .*Could not save private evidence file; omitted data is not available locally\./);
+  assert.match(result.text, /Evidence\. /);
+  assert.doesNotMatch(JSON.stringify(result), /private-blocking-file|ENOENT|File:|Use Pi read/);
+  assert.equal(result.isError, true);
+  assert.deepEqual(result.issues?.map(({ code }) => code), ["overflow_save"]);
+  assert.equal(await readFile(unusable, "utf8"), "untouched");
+  assert.equal(calls.length, 1);
+});
+
+test("oversized HTTP replies explicitly qualify surviving evidence without creating a misleading file", async (t) => {
+  const { run, temp } = setup(t, ({ body }) => body.query === "large reply"
+    ? json({ results: [page("large", "A".repeat(2 * 1024 * 1024))] }, { headers: { "x-request-id": "too-big" } })
+    : json({ results: [page("small", "Retained evidence")] }));
+  const result = await run(SEARCH, { ...simple, queries: [...simple.queries, "large reply"] });
+  assert.equal(result.isError, false);
+  assert.match(result.text, /Retained evidence/);
+  assert.match(result.text, /2 MiB safety limit; no evidence from this response was retained\. Request ID: too-big/);
+  assert.deepEqual(result.issues?.map(({ index, code }) => [index, code]), [[2, "response_too_large"]]);
+  assert.deepEqual(await readdir(temp), []);
 });
 
 test("key lookup is read-only, scoped to the agent directory, and explicit nonempty env wins", async (t) => {

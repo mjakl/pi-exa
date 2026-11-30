@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -12,7 +12,9 @@ try {
   const cwd = join(root, "cwd");
   const pkg = join(root, "package");
   const extensions = join(agentDir, "extensions");
-  await Promise.all([mkdir(extensions, { recursive: true }), mkdir(cwd), mkdir(pkg)]);
+  const temp = join(root, "tmp");
+  await Promise.all([mkdir(extensions, { recursive: true }), mkdir(cwd), mkdir(pkg), mkdir(temp)]);
+  process.env.TMPDIR = temp;
   process.env.PI_CODING_AGENT_DIR = agentDir;
   process.env.PI_OFFLINE = "1";
   delete process.env.EXA_API_KEY;
@@ -30,10 +32,13 @@ export default (pi) => pi.registerTool({ name: "sibling_tool", label: "Sibling",
   const pi = (host
     ? await import(pathToFileURL(resolve(host, "node_modules/@earendil-works/pi-coding-agent/dist/index.js")).href)
     : await import("@earendil-works/pi-coding-agent")) as typeof import("@earendil-works/pi-coding-agent");
-  const loader = new pi.DefaultResourceLoader({ cwd, agentDir });
-  await loader.reload();
-  assert.deepEqual(loader.getExtensions().errors, []);
-  const { session } = await pi.createAgentSession({ cwd, agentDir, resourceLoader: loader, sessionManager: pi.SessionManager.inMemory() });
+  const runtime = await pi.createAgentSessionRuntime(async ({ cwd, sessionManager, sessionStartEvent }) => {
+    const services = await pi.createAgentSessionServices({ cwd, agentDir });
+    assert.deepEqual(services.resourceLoader.getExtensions().errors, []);
+    return { ...await pi.createAgentSessionFromServices({ services, sessionManager, sessionStartEvent }), services, diagnostics: services.diagnostics };
+  }, { cwd, agentDir, sessionManager: pi.SessionManager.inMemory() });
+  const { session } = runtime;
+  let path: string;
   try {
     await session.bindExtensions({});
     const expected = ["pi_exa_fetch", "pi_exa_search"];
@@ -42,10 +47,36 @@ export default (pi) => pi.registerTool({ name: "sibling_tool", label: "Sibling",
     assert.deepEqual(registered, expected);
     for (const name of [...expected, "read", "sibling_tool"]) assert.ok(active.includes(name), `inactive: ${name}`);
     assert.equal(requests, 0);
-    console.log(`Offline Pi load (Node ${process.version}): ${registered.join(", ")}; sibling and built-in tools active`);
+    const url = "https://example.test/paper";
+    const late = "Warmup lasted 2,000 steps; not evaluated in the field.";
+    process.env.EXA_API_KEY = "fake-credential-for-offline-smoke";
+    process.env.PI_EXA_FETCH_CHARS = "1024";
+    globalThis.fetch = async (target, init) => {
+      assert.equal(++requests, 1, "no second Exa request");
+      assert.equal(target, "https://api.exa.ai/contents");
+      assert.deepEqual(JSON.parse(String(init?.body)), { urls: [url], text: true });
+      return Response.json({ results: [{ url, title: "Offline paper", text: `## Introduction\n${"An observation.\n".repeat(200)}\n## Training schedule\n${late}` }] });
+    };
+    const fetch = session.agent.state.tools.find(({ name }) => name === "pi_exa_fetch")!;
+    const read = session.agent.state.tools.find(({ name }) => name === "read")!;
+    const response = await fetch.execute("preview", { urls: [url] });
+    const preview = response.content[0];
+    assert.equal(preview.type, "text");
+    assert.ok(preview.text.length <= 1024);
+    assert.ok(!preview.text.includes(late));
+    const [, filename] = /^PARTIAL PREVIEW .* File: (.+)\. Use Pi read/m.exec(preview.text)!;
+    path = JSON.parse(filename);
+    const [, start, end] = /Source 1 § lines (\d+)–(\d+) — Training schedule/.exec(preview.text)!;
+    const recovered = await read.execute("next-turn-read", { path, offset: Number(start), limit: Number(end) - Number(start) + 1 });
+    const text = recovered.content[0];
+    assert.equal(text.type, "text");
+    assert.ok(text.text.startsWith(`## Training schedule\n${late}`), text.text);
+    assert.equal(requests, 1);
+    console.log(`Offline Pi load/read (Node ${process.version}): ${registered.join(", ")}; sibling and built-ins active; late evidence read from lines ${start}–${end} after one mocked request`);
   } finally {
-    session.dispose();
+    await runtime.dispose();
   }
+  await assert.rejects(stat(path), { code: "ENOENT" });
 } finally {
   await rm(root, { force: true, recursive: true });
 }
