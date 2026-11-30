@@ -9,7 +9,6 @@ import register from "../src/index.ts";
 
 const SEARCH = "pi_exa_search";
 const FETCH = "pi_exa_fetch";
-const DEEP = "pi_exa_deep_research";
 const KEY = "fake-credential-for-tests-only";
 const objective = "Prefer official sources and extract dated measurements.";
 const simple = { queries: ["battery efficiency in winter"], objective };
@@ -54,9 +53,9 @@ function setup(t: TestContext, respond: (call: Call) => Response | Promise<Respo
   return { calls, definitions, run };
 }
 
-test("registers exactly the three compact definitions without changing other tools", (t) => {
+test("registers only search and fetch with compact definitions", (t) => {
   const { definitions } = setup(t);
-  assert.deepEqual([...definitions.keys()], [SEARCH, FETCH, DEEP]);
+  assert.deepEqual([...definitions.keys()], [SEARCH, FETCH]);
   const characters = JSON.stringify([...definitions.values()]).length;
   assert.ok(characters <= 5000, `serialized definitions: ${characters} chars`);
 });
@@ -87,6 +86,7 @@ test("search uses objective, nested highlights and filters; deduplicates and ran
 test("invalid search combinations and URL ranges fail locally; lite never sends freshness", async (t) => {
   const { calls, run } = setup(t);
   for (const bad of [
+    { type: "deep" }, { type: "deep-lite" },
     { objective: "  BATTERY efficiency in winter " }, { objective: "   " }, { queries: Array(5).fill("query") },
     { type: "lite", maxAgeHours: -1 }, { maxAgeHours: 721 }, { maxAgeHours: 1.5 },
     { category: "people", excludeDomains: ["example.test"] }, { category: "company", startPublishedDate: "2025-01-01T00:00:00Z" },
@@ -135,41 +135,13 @@ test("fetch uses one bounded batch; reconciles reordered mixed statuses without 
   assert.match(full.text, /cached content only[^]*Requested page text/);
 });
 
-test("deep asks Exa for text synthesis and renders supplied field grounding apart from retrieved evidence", async (t) => {
-  const query = "Why did results disagree?";
-  const { calls, run } = setup(t, () => json({
-    results: [page("uncited", "Retrieved but not cited"), page("study", "Independent corroboration")],
-    notices: [{ code: "FALLBACK", message: "Some requested sources were not available." }],
-    output: { content: "Different cohorts; the evidence is limited.", grounding: [
-      { field: "content", confidence: "medium", citations: [{ title: "Primary study", url: "https://example.test/study" }, { title: "INVALID CITATION", url: "javascript:alert(1)" }] },
-      { field: "exceptions", citations: [] },
-    ] },
-  }));
-  const result = await run(DEEP, { query, type: "deep-lite", additionalQueries: ["Compare study designs", "compare study designs", query] });
-  assert.equal(calls.length, 1);
-  assert.match(calls[0].url, /\/search$/);
-  assert.equal(calls[0].body.type, "deep-lite");
-  assert.deepEqual(calls[0].body.additionalQueries, ["Compare study designs"]);
-  assert.equal((calls[0].body.outputSchema as { type: string }).type, "text");
-  assert.match(result.text, /Exa synthesis\nDifferent cohorts; the evidence is limited./);
-  assert.match(result.text, /content; Exa confidence: medium: Primary study — https:\/\/example\.test\/study/);
-  assert.match(result.text, /exceptions: no usable citation supplied./);
-  assert.match(result.text, /Some requested sources were not available/);
-  assert.match(result.text, /not necessarily cited[^]*\/uncited\nRetrieved but not cited/);
-  assert.doesNotMatch(result.text, /INVALID CITATION|javascript:/);
-  await run(DEEP, { query });
-  assert.equal(calls[1].body.type, "deep");
-  assert.ok(!("additionalQueries" in calls[1].body));
-});
-
 test("total text budgets include notices, use leftover room and preserve complete links and truncation markers", async (t) => {
   const payload = "Long evidence. ".repeat(2200);
-  const { run } = setup(t, ({ url, body }) => json({
+  const { run } = setup(t, ({ body }) => json({
     results: [body.urls ? { ...page("linked"), text: payload } : page("linked", payload)],
     notices: [{ code: "QUALIFIED", message: `Scope limited. ${payload}` }],
-    ...(url.endsWith("search") && body.outputSchema ? { output: { content: payload, grounding: [{ field: "content", citations: [page("citation")] }] } } : {}),
   }));
-  for (const [tool, args, suffix, defaultBudget] of [[SEARCH, simple, "SEARCH", 8000], [FETCH, { urls: ["https://example.test/linked"] }, "FETCH", 16000], [DEEP, { query: "test research" }, "DEEP", 12000]] as const) {
+  for (const [tool, args, suffix, defaultBudget] of [[SEARCH, simple, "SEARCH", 8000], [FETCH, { urls: ["https://example.test/linked"] }, "FETCH", 16000]] as const) {
     const key = `PI_EXA_${suffix}_CHARS`;
     env(t, key);
     for (const limit of [defaultBudget, 1024]) {
@@ -179,7 +151,6 @@ test("total text budgets include notices, use leftover room and preserve complet
       assert.match(text, /https:\/\/example\.test\/linked\n/);
       assert.match(text, /QUALIFIED.*Scope limited/);
       assert.match(text, /\[truncated\]/);
-      if (tool === DEEP) assert.match(text, /https:\/\/example\.test\/citation/);
     }
   }
 });
@@ -304,20 +275,22 @@ test("global three-slot queue spans calls, skips cancelled waiters, and holds sl
   const search = run(SEARCH, { ...simple, queries: ["one query", "second query", "third query"] });
   await three.promise;
   const cancelled = run(FETCH, { urls: ["https://example.test/drop"] }, controller.signal);
-  const survives = run(DEEP, { query: "waiting deep query" });
+  const keptUrls = ["https://example.test/keep"];
+  const survives = run(FETCH, { urls: keptUrls });
   await setImmediate();
   assert.equal(calls.length, 3);
   controller.abort();
   assert.equal((await cancelled).issues?.[0].code, "cancelled");
   finish(bodies[0]);
   await four.promise;
-  assert.equal(calls[3].body.query, "waiting deep query");
+  assert.equal(calls[3].url, "https://api.exa.ai/contents");
+  assert.deepEqual(calls[3].body.urls, keptUrls);
   for (const body of bodies.slice(1)) finish(body);
   await Promise.all([search, survives]);
   assert.equal(calls.length, 4);
 });
 
-test("30s search and 120s deep deadlines cancel active response reads and retain the request ID", async (t) => {
+test("both tools cancel stalled response reads at 30s and retain request IDs", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let number = 0;
   let readsCancelled = 0;
@@ -327,17 +300,17 @@ test("30s search and 120s deep deadlines cancel active response reads and retain
     cancel() { readsCancelled++; },
   }), { headers: { "x-request-id": `stalled-${number}` } }));
   const search = run(SEARCH, simple);
-  const deep = run(DEEP, { query: "Long research" });
+  const fetched = run(FETCH, { urls: ["https://example.test/stalled"] });
   await two.promise;
   await setImmediate();
-  t.mock.timers.tick(30_000);
-  const first = await search;
-  assert.equal(first.issues?.[0].code, "timeout");
-  assert.equal(first.issues?.[0].requestId, "stalled-1");
-  assert.equal(readsCancelled, 1);
-  assert.equal(calls[1].signal.aborted, false);
-  t.mock.timers.tick(90_000);
-  assert.equal((await deep).issues?.[0].code, "timeout");
+  t.mock.timers.tick(29_999);
+  assert.ok(calls.every(({ signal }) => !signal.aborted));
+  t.mock.timers.tick(1);
+  assert.ok(calls.every(({ signal }) => signal.aborted));
+  for (const [i, response] of (await Promise.all([search, fetched])).entries()) {
+    assert.equal(response.issues?.[0].code, "timeout");
+    assert.equal(response.issues?.[0].requestId, `stalled-${i + 1}`);
+  }
   assert.equal(readsCancelled, 2);
   assert.equal(calls.length, 2);
 });

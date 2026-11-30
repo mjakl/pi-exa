@@ -2,11 +2,12 @@ import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent"
 import { Type } from "typebox";
 import { describeError, ExaError, invalid, withExa, type ExaClient } from "./client.ts";
 import { clip, line } from "./report.ts";
-import { deepReport, fetchReport, searchReport, urlKey } from "./results.ts";
+import { fetchReport, searchReport, urlKey } from "./results.ts";
 
 const MAX_QUERIES = 4;
 const MAX_URLS = 7;
 const QUERY_LENGTH = 600;
+const TIMEOUT_MS = 30_000;
 const CATEGORIES = ["company", "publication", "news", "personal site", "financial report", "people"] as const;
 const object = { additionalProperties: false };
 const query = Type.String({ minLength: 1, maxLength: QUERY_LENGTH });
@@ -33,12 +34,6 @@ const fetchParams = Type.Object({
   maxAgeHours: age,
 }, object);
 
-const deepParams = Type.Object({
-  query: Type.String({ minLength: 1, maxLength: QUERY_LENGTH, description: "Research question and constraints." }),
-  type: Type.Optional(Type.Enum(["deep", "deep-lite"], { description: "Deep (default); deep-lite for lighter synthesis." })),
-  additionalQueries: Type.Optional(Type.Array(query, { minItems: 1, maxItems: 3, description: "Distinct seed queries for additional angles." })),
-}, object);
-
 function nonblank(value: string, field: string) {
   const trimmed = value.trim();
   if (!trimmed) invalid(`${field} must not be blank.`);
@@ -47,8 +42,8 @@ function nonblank(value: string, field: string) {
 
 const comparison = (text: string) => line(text).toLowerCase();
 
-function distinctQueries(values: string[], max: number) {
-  if (values.length < 1 || values.length > max) invalid(`Provide 1–${max} queries.`);
+function distinctQueries(values: string[]) {
+  if (values.length < 1 || values.length > MAX_QUERIES) invalid(`Provide 1–${MAX_QUERIES} queries.`);
   const distinct = new Map<string, string>();
   for (const value of values) {
     const text = nonblank(value, "Query");
@@ -75,23 +70,18 @@ function checkAge(maxAgeHours: number | undefined) {
   }
 }
 
-const limits = {
-  SEARCH: { budget: 8000, ms: 30_000 },
-  FETCH: { budget: 16000, ms: 30_000 },
-  DEEP: { budget: 12000, ms: 120_000 },
-};
+const budgets = { SEARCH: 8000, FETCH: 16000 };
 
 type Report = { text: string; errors: { error: ExaError; index?: number }[]; failed: boolean };
 
-async function execute(kind: keyof typeof limits, signal: AbortSignal | undefined, prepare: (budget: number) => (client: ExaClient) => Promise<Report>) {
-  const { budget: fallback, ms } = limits[kind];
+async function execute(kind: keyof typeof budgets, signal: AbortSignal | undefined, prepare: (budget: number) => (client: ExaClient) => Promise<Report>) {
   const configured = process.env[`PI_EXA_${kind}_CHARS`];
   const n = configured && /^\d+$/.test(configured) ? Number(configured) : 0;
-  const budget = n >= 1024 && n <= 64_000 ? n : fallback;
+  const budget = n >= 1024 && n <= 64_000 ? n : budgets[kind];
   let result: Report;
   try {
     if (signal?.aborted) throw new ExaError("cancelled", "Exa tool cancelled locally.");
-    result = await withExa(getAgentDir(), ms, signal, prepare(budget));
+    result = await withExa(getAgentDir(), TIMEOUT_MS, signal, prepare(budget));
   } catch (error) {
     const safe = error instanceof ExaError ? error : new ExaError("internal", "Exa tool failed locally.");
     result = { text: describeError(safe), errors: [{ error: safe }], failed: true };
@@ -109,12 +99,13 @@ export default function (pi: ExtensionAPI) {
     label: "Exa search",
     description: "Discover ranked web sources with relevant excerpts returned in the same response.",
     promptSnippet: "Find sources with relevant highlights.",
-    promptGuidelines: ["Use pi_exa_search to discover sources; refine thin results and read only promising URLs, not every hit."],
+    promptGuidelines: ["Use pi_exa_search when you need to find sources; refine thin results instead of fetching every hit."],
     parameters: searchParams,
     execute(_id, args, signal) {
       return execute("SEARCH", signal, (budget) => {
         const { type = "auto", numResults = 4, category, includeDomains, excludeDomains, startPublishedDate, endPublishedDate, maxAgeHours } = args;
-        const queries = distinctQueries(args.queries, MAX_QUERIES);
+        if (type !== "auto" && type !== "lite") invalid("Search type must be auto or lite.");
+        const queries = distinctQueries(args.queries);
         const objective = nonblank(args.objective, "Objective");
         if (queries.some((value) => comparison(value) === comparison(objective))) invalid("The objective must describe the search turn's goal, not repeat a query.");
         if (type === "lite" && maxAgeHours !== undefined) invalid("Lite does not support maxAgeHours; omit it or use auto.");
@@ -137,6 +128,7 @@ export default function (pi: ExtensionAPI) {
     label: "Exa fetch",
     description: "Read specific, already selected URLs, with focused excerpts or bounded page text.",
     promptSnippet: "Read known URLs for direct evidence.",
+    promptGuidelines: ["Use pi_exa_fetch only for selected known URLs when you need to verify a claim or read more context."],
     parameters: fetchParams,
     execute(_id, args, signal) {
       return execute("FETCH", signal, (budget) => {
@@ -151,27 +143,6 @@ export default function (pi: ExtensionAPI) {
         checkAge(args.maxAgeHours);
         const focus = args.focus === undefined ? undefined : nonblank(args.focus, "Focus");
         return (client) => fetchReport(client, [...urls.values()], focus, args.maxAgeHours, budget);
-      });
-    },
-  });
-
-  pi.registerTool({
-    name: "pi_exa_deep_research",
-    label: "Exa deep research",
-    description: "Run one Exa deep search for multi-source synthesis, field grounding, and selected highlights. Slower and potentially more costly than search.",
-    promptSnippet: "Synthesize evidence for complex research questions.",
-    promptGuidelines: ["Use pi_exa_deep_research when discovering or reading individual sources is not enough; distinguish supplied grounding from uncited evidence."],
-    parameters: deepParams,
-    execute(_id, args, signal) {
-      return execute("DEEP", signal, (budget) => {
-        const query = nonblank(args.query, "Research question");
-        const additional = args.additionalQueries && distinctQueries(args.additionalQueries, 3).filter((value) => comparison(value) !== comparison(query));
-        return (client) => deepReport(client, {
-          query, type: args.type ?? "deep", numResults: 6,
-          ...(additional?.length ? { additionalQueries: additional } : {}),
-          contents: { highlights: { maxCharacters: 1000 } },
-          outputSchema: { type: "text", description: "Answer the research question. Preserve material disagreements, limitations, and uncertainty. Do not invent references." },
-        }, budget);
       });
     },
   });
