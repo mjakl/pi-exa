@@ -64,7 +64,7 @@ function renderSection({ title, blocks }: Section, budget: number) {
 
 export function report(budget: number, summary: string, ...sections: Section[]) {
   const remaining = sections.filter(({ blocks }) => blocks.length);
-  let free = budget - summary.length - 2 * Math.max(0, remaining.length - (summary ? 0 : 1));
+  let free = budget - summary.length - 2 * remaining.length;
   const allocations = new Map<Section, string>();
   // Small sections give unused space back to the remaining ones. Render in original order.
   const pending = [...remaining];

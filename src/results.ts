@@ -174,39 +174,3 @@ export async function fetchReport(client: ExaClient, urls: string[], focus: stri
     failed: !successes,
   };
 }
-
-export async function deepReport(client: ExaClient, options: RecordValue, budget: number) {
-  const response = await client.post("/search", options);
-  const output = record(response.data.output);
-  const conclusion = client.redact(string(output?.content));
-  if (!conclusion || !Array.isArray(response.data.results)) throw malformed(response.requestId);
-  const evidence = list(response.data.results).flatMap((value): Block[] => {
-    const page = record(value);
-    const url = link(page?.url, client.redact);
-    return url && page ? [{ heading: pageHeading(page, url, client.redact), notes: [{ text: excerpts(page, client.redact).join("\n— ") || "No highlight returned." }] }] : [];
-  });
-  const grounding = list(output?.grounding).flatMap((value): Block[] => {
-    const entry = record(value);
-    const field = clip(line(client.redact(string(entry?.field))), 100) || "unspecified field";
-    const confidence = ["low", "medium", "high"].includes(String(entry?.confidence)) ? `; Exa confidence: ${entry?.confidence}` : "";
-    const cited = new Map<string, Block>();
-    for (const item of list(entry?.citations)) {
-      const source = record(item);
-      const url = link(source?.url, client.redact);
-      if (url && source && !cited.has(urlKey(url)!)) {
-        cited.set(urlKey(url)!, { heading: `${field}${confidence}: ${pageHeading(source, url, client.redact)}` });
-      }
-    }
-    return cited.size ? [...cited.values()] : [{ heading: `${field}${confidence}: no usable citation supplied.` }];
-  });
-  return {
-    text: report(budget, "",
-      { title: "Exa synthesis", weight: 6, blocks: [{ notes: [{ text: conclusion }] }] },
-      { title: "Field grounding (as supplied by Exa)", weight: 4, blocks: grounding.length ? grounding : [{ heading: "No field grounding supplied." }] },
-      { title: "Exa qualifications", weight: 2, blocks: notices(response, client.redact) },
-      { title: "Retrieved source evidence (not necessarily cited)", weight: 4, blocks: evidence },
-    ),
-    errors: [],
-    failed: false,
-  };
-}

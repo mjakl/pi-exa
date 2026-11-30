@@ -36,8 +36,8 @@ export default (pi) => pi.registerTool({ name: "sibling_tool", label: "Sibling",
   const { session } = await pi.createAgentSession({ cwd, agentDir, resourceLoader: loader, sessionManager: pi.SessionManager.inMemory() });
   try {
     await session.bindExtensions({});
-    const expected = ["pi_exa_deep_research", "pi_exa_fetch", "pi_exa_search"];
-    const registered = session.getAllTools().map(({ name }) => name).filter((name) => /exa/i.test(name)).sort();
+    const expected = ["pi_exa_fetch", "pi_exa_search"];
+    const registered = session.getAllTools().filter(({ sourceInfo }) => sourceInfo.origin === "package").map(({ name }) => name).sort();
     const active = session.getActiveToolNames();
     assert.deepEqual(registered, expected);
     for (const name of [...expected, "read", "sibling_tool"]) assert.ok(active.includes(name), `inactive: ${name}`);
