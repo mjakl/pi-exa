@@ -3,10 +3,8 @@ import { evidenceText, line, type Evidence, type Note, type Source } from "./rep
 
 export function webUrl(value: unknown): URL | undefined {
   if (typeof value !== "string" || value.length > 2048 || !/^https?:\/\//i.test(value) || /[\s\u0000-\u001f\u007f<>]/u.test(value)) return;
-  try {
-    const url = new URL(value);
-    if (!url.username && !url.password) return url;
-  } catch { /* Invalid URL. */ }
+  const url = URL.parse(value);
+  if (url && !url.username && !url.password) return url;
 }
 
 export function urlKey(value: unknown) {
