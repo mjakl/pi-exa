@@ -64,9 +64,10 @@ function setup(t: TestContext, respond: (call: Call) => Response | Promise<Respo
   return { calls, definitions, run, temp, close };
 }
 
-test("registers only search and fetch with compact definitions", (t) => {
+test("registers only search and fetch, both inactive by default with compact definitions", (t) => {
   const { definitions } = setup(t);
   assert.deepEqual([...definitions.keys()], [SEARCH, FETCH]);
+  for (const tool of definitions.values()) assert.equal(tool.defaultActive, false, tool.name);
   const characters = JSON.stringify([...definitions.values()]).length;
   assert.ok(characters <= 5000, `serialized definitions: ${characters} chars`);
 });
