@@ -45,18 +45,31 @@ export default (pi) => pi.registerTool({ name: "sibling_tool", label: "Sibling",
     const registered = session.getAllTools().filter(({ sourceInfo }) => sourceInfo.origin === "package").map(({ name }) => name).sort();
     const active = session.getActiveToolNames();
     assert.deepEqual(registered, expected);
-    for (const name of [...expected, "read", "sibling_tool"]) assert.ok(active.includes(name), `inactive: ${name}`);
+    for (const name of expected) {
+      assert.ok(!active.includes(name), `active by default: ${name}`);
+      assert.ok(!session.agent.state.systemPrompt.includes(name), `in default prompt: ${name}`);
+    }
+    for (const name of ["read", "sibling_tool"]) assert.ok(active.includes(name), `inactive: ${name}`);
+    session.setActiveToolsByName([...active, ...expected]);
+    for (const name of expected) assert.ok(session.getActiveToolNames().includes(name), `not activated: ${name}`);
     assert.equal(requests, 0);
     const url = "https://example.test/paper";
     const late = "Warmup lasted 2,000 steps; not evaluated in the field.";
     process.env.EXA_API_KEY = "fake-credential-for-offline-smoke";
     process.env.PI_EXA_FETCH_CHARS = "1024";
     globalThis.fetch = async (target, init) => {
-      assert.equal(++requests, 1, "no second Exa request");
+      requests++;
+      if (target === "https://api.exa.ai/search") {
+        return Response.json({ results: [{ url, highlights: ["Offline search hit"] }] });
+      }
       assert.equal(target, "https://api.exa.ai/contents");
       assert.deepEqual(JSON.parse(String(init?.body)), { urls: [url], text: true });
       return Response.json({ results: [{ url, title: "Offline paper", text: `## Introduction\n${"An observation.\n".repeat(200)}\n## Training schedule\n${late}` }] });
     };
+    const search = session.agent.state.tools.find(({ name }) => name === "pi_exa_search")!;
+    const hit = await search.execute("discover", { queries: ["training schedule"], objective: "Find the paper describing warmup." });
+    assert.equal(hit.content[0].type, "text");
+    assert.match(hit.content[0].text, /Offline search hit/);
     const fetch = session.agent.state.tools.find(({ name }) => name === "pi_exa_fetch")!;
     const read = session.agent.state.tools.find(({ name }) => name === "read")!;
     const response = await fetch.execute("preview", { urls: [url] });
@@ -71,8 +84,8 @@ export default (pi) => pi.registerTool({ name: "sibling_tool", label: "Sibling",
     const text = recovered.content[0];
     assert.equal(text.type, "text");
     assert.ok(text.text.startsWith(`## Training schedule\n${late}`), text.text);
-    assert.equal(requests, 1);
-    console.log(`Offline Pi load/read (Node ${process.version}): ${registered.join(", ")}; sibling and built-ins active; late evidence read from lines ${start}–${end} after one mocked request`);
+    assert.equal(requests, 2, "one search and one fetch; reading overflow must not query Exa");
+    console.log(`Offline Pi load/read (Node ${process.version}): ${registered.join(", ")} inactive by default, both invoked after activation; late evidence read from lines ${start}–${end}`);
   } finally {
     await runtime.dispose();
   }

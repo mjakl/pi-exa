@@ -108,6 +108,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", store.close);
   pi.registerTool({
     name: "pi_exa_search",
+    defaultActive: false,
     label: "Exa search",
     description: "Discover ranked sources with query-relevant highlights, not full pages. Long results include a preview and local evidence file.",
     promptSnippet: "Find sources with relevant highlights.",
@@ -137,6 +138,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool({
     name: "pi_exa_fetch",
+    defaultActive: false,
     label: "Exa fetch",
     description: "Read selected URLs as focused excerpts or full page text. Long results include a preview and local evidence file.",
     promptSnippet: "Read known URLs for direct evidence.",

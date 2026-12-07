@@ -20,6 +20,8 @@ Keep the file private (`chmod 600 ~/.pi/agent/extensions/pi-exa.env`). A nonempt
 
 ## Tools
 
+Both tools register **inactive by default**: their schemas and guidance stay out of the model context until enabled. Run `pi --tools +pi_exa_search,+pi_exa_fetch` to add them for one session without replacing your usual tools. For the same defaults across sessions, use `"defaultTools": ["+pi_exa_search", "+pi_exa_fetch"]` in `settings.json`. To enable them for a particular agent, include `pi_exa_search` and `pi_exa_fetch` in its `tools:` list.
+
 | Tool | Use it for | Limits |
 | --- | --- | --- |
 | `pi_exa_search` | Find sources with query-relevant highlights, not full pages. Provide distinct natural-language queries and an `objective` explaining what the larger task needs, not a restatement of a query. Refine weak results or fetch only selected hits. | 1–4 queries, 4 results per query by default (up to 10). `auto` by default, or faster index-only `lite`. Supports category (including `publication`), domain include/exclude lists, and ISO 8601 publication dates. `company` and `people` reject date filters; `people` also rejects `excludeDomains`. |
