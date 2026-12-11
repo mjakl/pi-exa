@@ -45,9 +45,15 @@ function setup(t: TestContext, respond: (call: Call) => Response | Promise<Respo
   const temp = mkdtempSync(join(tmpdir(), "pi-exa-test-"));
   env(t, "TMPDIR", temp);
   let close!: () => Promise<void>;
+  let activeTools: string[] = [];
+  let beforeStart!: (event: { systemPrompt: string; systemPromptOptions?: { sections: Record<string, string> } }) => { systemPrompt?: string } | undefined;
   register({
     registerTool(tool: Definition) { definitions.set(tool.name, tool); },
-    on(event: string, handler: typeof close) { if (event === "session_shutdown") close = handler; },
+    getActiveTools() { return activeTools; },
+    on(event: string, handler: unknown) {
+      if (event === "session_shutdown") close = handler as typeof close;
+      if (event === "before_agent_start") beforeStart = handler as typeof beforeStart;
+    },
   } as ExtensionAPI);
   t.after(async () => {
     await close?.();
@@ -61,7 +67,7 @@ function setup(t: TestContext, respond: (call: Call) => Response | Promise<Respo
     const text = result.content.map((item) => item.type === "text" ? item.text : "").join("\n");
     return { text, isError: result.isError, issues: (result.details as { errors?: { code: string; requestId?: string; index?: number }[] } | undefined)?.errors };
   }
-  return { calls, definitions, run, temp, close };
+  return { calls, definitions, run, temp, close, beforeStart, setActiveTools(names: string[]) { activeTools = names; } };
 }
 
 test("registers only search and fetch, both inactive by default with compact definitions", (t) => {
@@ -479,4 +485,47 @@ test("both tools cancel stalled response reads at 30s and retain request IDs", a
   }
   assert.equal(readsCancelled, 2);
   assert.equal(calls.length, 2);
+});
+
+test("before_agent_start restores active tool guidelines for custom prompts via sections.exa and legacy fallback", (t) => {
+  const { definitions, beforeStart, setActiveTools } = setup(t);
+  const [searchRule, previewRule] = definitions.get(SEARCH)!.promptGuidelines!;
+  const [fetchRule] = definitions.get(FETCH)!.promptGuidelines!;
+
+  // Inactive tools add nothing.
+  const inactiveSections: Record<string, string> = { other: "Keep." };
+  assert.equal(beforeStart({ systemPrompt: "Custom prompt.", systemPromptOptions: { sections: inactiveSections } }), undefined);
+  assert.deepEqual(inactiveSections, { other: "Keep." });
+
+  // Search only: search + preview, no fetch.
+  setActiveTools(["read", SEARCH]);
+  const searchSections: Record<string, string> = {};
+  assert.equal(beforeStart({ systemPrompt: "Custom prompt.", systemPromptOptions: { sections: searchSections } }), undefined);
+  assert.equal(searchSections.exa, `- ${searchRule}\n- ${previewRule}`);
+
+  // Fetch only: fetch + preview, no search.
+  setActiveTools(["read", FETCH]);
+  const fetchSections: Record<string, string> = {};
+  assert.equal(beforeStart({ systemPrompt: "Custom prompt.", systemPromptOptions: { sections: fetchSections } }), undefined);
+  assert.equal(fetchSections.exa, `- ${fetchRule}\n- ${previewRule}`);
+
+  // Both active: all three rules, preview deduplicated, sibling sections preserved.
+  setActiveTools(["read", SEARCH, FETCH]);
+  const bothSections: Record<string, string> = { other: "Keep." };
+  assert.equal(beforeStart({ systemPrompt: "Custom prompt.", systemPromptOptions: { sections: bothSections } }), undefined);
+  assert.deepEqual(bothSections, {
+    other: "Keep.",
+    exa: `- ${searchRule}\n- ${fetchRule}\n- ${previewRule}`,
+  });
+
+  // Default prompt already containing the rules is left untouched.
+  const alreadyPresent = `Default prompt\n- ${searchRule}\n- ${fetchRule}\n- ${previewRule}`;
+  const untouchedSections: Record<string, string> = {};
+  assert.equal(beforeStart({ systemPrompt: alreadyPresent, systemPromptOptions: { sections: untouchedSections } }), undefined);
+  assert.deepEqual(untouchedSections, {});
+
+  // Legacy hosts without structured sections receive appended text and stay idempotent.
+  const fallback = beforeStart({ systemPrompt: "Custom prompt." });
+  assert.equal(fallback?.systemPrompt, `Custom prompt.\n\nExa research tools:\n- ${searchRule}\n- ${fetchRule}\n- ${previewRule}`);
+  assert.equal(beforeStart({ systemPrompt: fallback!.systemPrompt! }), undefined);
 });
