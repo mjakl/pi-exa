@@ -202,7 +202,7 @@ export async function renderEvidence(evidence: Evidence, budget: number, save: (
   const qualifications = evidence.qualifications.length ? ["Exa qualifications", ...evidence.qualifications.map((text) => wrap(text).join("\n"))].join("\n\n") : "";
   const lead = [summary, qualifications, ...(sources.length ? [evidence.title] : [])].filter(Boolean).join("\n\n");
   const body = [lead, ...sources.map(({ text }) => text)].join("\n\n");
-  if (COMPLETE.length + 2 + body.length <= budget) return { text: `${COMPLETE}\n\n${body}`, saveFailed: false };
+  if (COMPLETE.length + 2 + body.length <= budget) return { text: `${COMPLETE}\n\n${body}`, saveFailed: false, truncated: false, overflowPath: undefined as string | undefined };
 
   const index = indexedReport(body, sources, lead);
   const notice = (shown: number, path?: string) => `PARTIAL PREVIEW — more data exists: ${shown}/${body.length} report characters shown. ${path
@@ -222,5 +222,7 @@ export async function renderEvidence(evidence: Evidence, budget: number, save: (
   return {
     text: [notice(preview.shown, path), UNTRUSTED, inline, preview.text].filter(Boolean).join("\n\n"),
     saveFailed: !path,
+    truncated: true,
+    overflowPath: path,
   };
 }

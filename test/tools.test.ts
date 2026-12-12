@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import register from "../src/index.ts";
+import register, { type ExaToolDetails } from "../src/index.ts";
 
 const SEARCH = "pi_exa_search";
 const FETCH = "pi_exa_fetch";
@@ -65,7 +65,8 @@ function setup(t: TestContext, respond: (call: Call) => Response | Promise<Respo
     assert.ok(tool);
     const result = await tool.execute("test-call", args, signal, undefined, {} as Parameters<Definition["execute"]>[4]);
     const text = result.content.map((item) => item.type === "text" ? item.text : "").join("\n");
-    return { text, isError: result.isError, issues: (result.details as { errors?: { code: string; requestId?: string; index?: number }[] } | undefined)?.errors };
+    const details = result.details as ExaToolDetails | undefined;
+    return { text, isError: result.isError, details, issues: details?.errors };
   }
   return { calls, definitions, run, temp, close, beforeStart, setActiveTools(names: string[]) { activeTools = names; } };
 }
@@ -528,4 +529,125 @@ test("before_agent_start restores active tool guidelines for custom prompts via 
   const fallback = beforeStart({ systemPrompt: "Custom prompt." });
   assert.equal(fallback?.systemPrompt, `Custom prompt.\n\nExa research tools:\n- ${searchRule}\n- ${fetchRule}\n- ${previewRule}`);
   assert.equal(beforeStart({ systemPrompt: fallback!.systemPrompt! }), undefined);
+});
+
+test("search and fetch emit compact, redacted version-1 structured details including overflow paths", async (t) => {
+  const longTitle = `${"A".repeat(260)} title`;
+  const longSnippet = `${"B".repeat(1200)} snippet`;
+  const { run, temp } = setup(t, ({ url }) => {
+    if (url.endsWith("/search")) {
+      return json({
+        results: [
+          {
+            url: "https://example.test/dated",
+            title: longTitle,
+            publishedDate: "2026-04-15T10:30:00Z",
+            highlights: [longSnippet, "Second highlight"],
+          },
+          {
+            url: "https://example.test/no-highlight",
+            title: `Leaked ${KEY} title`,
+            highlights: [],
+          },
+          {
+            url: `https://example.test/secret?k=${KEY}`,
+            title: "Should be omitted",
+            highlights: ["hidden"],
+          },
+        ],
+      });
+    }
+    return json({
+      results: [
+        {
+          id: "https://example.test/ok",
+          url: "https://example.test/ok",
+          title: "Good Page",
+          publishedDate: "2026-03-01",
+          highlights: [`Clean excerpt without ${KEY}`],
+        },
+        {
+          id: "https://example.test/miss",
+          url: "https://example.test/miss",
+          title: "Miss Page",
+          highlights: [],
+        },
+      ],
+      statuses: [
+        { id: "https://example.test/ok", status: "success" },
+        { id: "https://example.test/miss", status: "success" },
+        { id: "https://example.test/fail", status: "error", error: { tag: "CRAWL_NOT_FOUND", httpStatusCode: 404 } },
+      ],
+    });
+  });
+
+  const search = await run(SEARCH, simple);
+  assert.equal(search.isError, false);
+  assert.equal(search.details?.version, 1);
+  assert.equal(search.details?.kind, "search");
+  assert.equal(search.details?.truncated, undefined);
+  assert.equal(search.details?.overflowPath, undefined);
+  assert.equal(search.details?.sources.length, 2);
+  assert.equal(search.details?.sources[0]?.url, "https://example.test/dated");
+  assert.equal(search.details?.sources[0]?.publishedDate, "2026-04-15");
+  assert.equal(search.details?.sources[0]?.status, "ok");
+  assert.ok((search.details?.sources[0]?.title?.length ?? 0) <= 200);
+  assert.ok((search.details?.sources[0]?.snippet?.length ?? 0) <= 240);
+  assert.equal(search.details?.sources[1]?.url, "https://example.test/no-highlight");
+  assert.equal(search.details?.sources[1]?.status, "empty");
+  assert.equal(search.details?.sources[1]?.snippet, undefined);
+  assert.ok(!JSON.stringify(search.details).includes(KEY));
+
+  const fetched = await run(FETCH, {
+    urls: ["https://example.test/ok", "https://example.test/miss", "https://example.test/fail"],
+    focus: "What is measured?",
+  });
+  assert.equal(fetched.isError, false);
+  assert.equal(fetched.details?.version, 1);
+  assert.equal(fetched.details?.kind, "fetch");
+  assert.deepEqual(
+    fetched.details?.sources.map(({ url, status }) => ({ url, status })),
+    [
+      { url: "https://example.test/ok", status: "ok" },
+      { url: "https://example.test/miss", status: "focus_miss" },
+      { url: "https://example.test/fail", status: "error" },
+    ],
+  );
+  assert.equal(fetched.details?.sources[0]?.title, "Good Page");
+  assert.equal(fetched.details?.sources[0]?.publishedDate, "2026-03-01");
+  assert.equal(fetched.details?.errors?.length, 1);
+  assert.ok(!JSON.stringify(fetched.details).includes(KEY));
+
+  // Overflow exposes truncated: true and the saved evidence path.
+  env(t, "PI_EXA_SEARCH_CHARS", "1024");
+  const overflow = await run(SEARCH, {
+    queries: ["q1", "q2"],
+    objective: "Force overflow preview for details check.",
+  });
+  assert.equal(overflow.isError, false);
+  assert.equal(overflow.details?.truncated, true);
+  assert.ok(overflow.details?.overflowPath);
+  const saved = await readFile(overflow.details.overflowPath, "utf8");
+  assert.match(saved, /https:\/\/example\.test\/dated/);
+
+  // Failed overflow save keeps truncated: true, omits overflowPath, and records overflow_save.
+  const blocker = join(temp, "not-a-dir");
+  await writeFile(blocker, "x");
+  env(t, "TMPDIR", blocker);
+  const unsaved = await run(SEARCH, {
+    queries: ["q1", "q2"],
+    objective: "Force unsaved overflow check.",
+  });
+  assert.equal(unsaved.isError, true);
+  assert.equal(unsaved.details?.truncated, true);
+  assert.equal(unsaved.details?.overflowPath, undefined);
+  assert.equal(unsaved.details?.errors?.[0]?.code, "overflow_save");
+
+  // Local validation errors still return version-1 details with empty sources.
+  const invalidCall = await run(SEARCH, { queries: [], objective });
+  assert.equal(invalidCall.isError, true);
+  assert.deepEqual(invalidCall.details?.version, 1);
+  assert.deepEqual(invalidCall.details?.kind, "search");
+  assert.deepEqual(invalidCall.details?.sources, []);
+  assert.equal(invalidCall.details?.errors?.[0]?.code, "invalid_input");
 });

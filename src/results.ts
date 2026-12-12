@@ -1,5 +1,21 @@
 import { describeError, ExaError, list, malformed, record, type ExaClient, type ExaResponse, type RecordValue } from "./client.ts";
-import { evidenceText, line, type Evidence, type Note, type Source } from "./report.ts";
+import { clip, evidenceText, line, type Evidence, type Note, type Source } from "./report.ts";
+
+export interface ExaSourceDetail {
+  url: string;
+  title?: string;
+  publishedDate?: string;
+  status: "ok" | "focus_miss" | "empty" | "error";
+  snippet?: string;
+}
+
+const TITLE_CAP = 200;
+const SNIPPET_CAP = 240;
+
+function detailText(text: string | undefined, max: number) {
+  const clean = text ? line(text) : "";
+  return clean ? clip(clean, max) : undefined;
+}
 
 export function webUrl(value: unknown): URL | undefined {
   if (typeof value !== "string" || value.length > 2048 || !/^https?:\/\//i.test(value) || /[\s\u0000-\u001f\u007f<>]/u.test(value)) return;
@@ -29,8 +45,9 @@ function link(value: unknown, redact: ExaClient["redact"]) {
 
 function metadata(page: RecordValue, redact: ExaClient["redact"]) {
   const title = line(safeText(page.title, redact));
-  const date = line(safeText(page.publishedDate, redact));
-  return { title, date: /^\d{4}-\d{2}-\d{2}(T[\d:.]+Z)?$/.test(date) ? ` (published ${date.slice(0, 10)})` : "" };
+  const rawDate = line(safeText(page.publishedDate, redact));
+  const publishedDate = /^\d{4}-\d{2}-\d{2}(T[\d:.]+Z)?$/.test(rawDate) ? rawDate.slice(0, 10) : undefined;
+  return { title, date: publishedDate ? ` (published ${publishedDate})` : "", publishedDate };
 }
 
 function excerpts(page: RecordValue, redact: ExaClient["redact"]) {
@@ -72,7 +89,7 @@ export async function searchReport(client: ExaClient, queries: string[], options
       return error;
     }
   }));
-  const sources = new Map<string, { heading: string; label: string; versions: Attribution; evidence: Attribution; misses: Set<number> }>();
+  const sources = new Map<string, { url: string; title: string; publishedDate?: string; heading: string; label: string; versions: Attribution; evidence: Attribution; misses: Set<number> }>();
   const counts = queries.map(() => 0);
   const depths = outcomes.map((result) => result instanceof ExaError ? 0 : result.pages.length);
   // Interleave ranks in input order rather than grouping by query or arrival time.
@@ -85,12 +102,15 @@ export async function searchReport(client: ExaClient, queries: string[], options
       const key = urlKey(url);
       if (!key) return;
       counts[i]++;
-      const { title, date } = metadata(page, client.redact);
+      const { title, date, publishedDate } = metadata(page, client.redact);
       const heading = `${title ? `${title} — ` : ""}${url}${date}`;
       let source = sources.get(key);
       if (!source) {
-        source = { heading, label: title || url, versions: new Map(), evidence: new Map(), misses: new Set() };
+        source = { url, title, publishedDate, heading, label: title || url, versions: new Map(), evidence: new Map(), misses: new Set() };
         sources.set(key, source);
+      } else {
+        if (!source.title && title) source.title = title;
+        if (!source.publishedDate && publishedDate) source.publishedDate = publishedDate;
       }
       attribute(source.versions, heading, i + 1);
       const highlights = excerpts(page, client.redact);
@@ -119,7 +139,18 @@ export async function searchReport(client: ExaClient, queries: string[], options
       ],
     })),
   };
-  return { evidence, errors, failed: errors.length === queries.length };
+  const detailSources: ExaSourceDetail[] = [...sources.values()].map(({ url, title, publishedDate, evidence }) => {
+    const firstTitle = detailText(title, TITLE_CAP);
+    const firstSnippet = detailText(evidence.keys().next().value, SNIPPET_CAP);
+    return {
+      url,
+      ...(firstTitle ? { title: firstTitle } : {}),
+      ...(publishedDate ? { publishedDate } : {}),
+      status: evidence.size > 0 ? "ok" : "empty",
+      ...(firstSnippet ? { snippet: firstSnippet } : {}),
+    };
+  });
+  return { evidence, sources: detailSources, errors, failed: errors.length === queries.length };
 }
 
 function matches(expected: string, value: unknown) {
@@ -153,6 +184,7 @@ export async function fetchReport(client: ExaClient, urls: string[], focus: stri
   const statuses = list(data.statuses).map(record);
   const outcomes: string[] = [];
   const sources: Source[] = [];
+  const detailSources: ExaSourceDetail[] = [];
   const errors: { index: number; error: ExaError }[] = [];
   let successes = 0;
   const content = (page: RecordValue) => focus ? excerpts(page, client.redact) : [safeText(page.text, client.redact)].filter(Boolean);
@@ -174,29 +206,62 @@ export async function fetchReport(client: ExaClient, urls: string[], focus: stri
     const status = statuses.find((entry) => matches(url, entry?.id));
     const origin = status?.source === "cached" || status?.source === "crawled" ? ` (${status.source})` : "";
     const urlPages = pages[i].map((page) => ({ page, passages: content(page) }));
+    const hasPassages = urlPages.some(({ passages }) => passages.length > 0);
     let summary: string;
+    let detailStatus: ExaSourceDetail["status"];
     if (status?.status === "error") {
       summary = `failed${statusError(record(status.error))}${origin}`;
+      detailStatus = "error";
       errors.push({ index: i + 1, error: new ExaError("fetch_failed", summary, undefined, requestId) });
     } else if (status?.status === "success" || urlPages.length) {
       successes++;
-      summary = `${urlPages.some(({ passages }) => passages.length) ? "success" : missing}${origin}`;
+      summary = `${hasPassages ? "success" : missing}${origin}`;
+      detailStatus = hasPassages ? "ok" : focus ? "focus_miss" : "empty";
     } else {
       summary = "no matching result/status";
+      detailStatus = "error";
       errors.push({ index: i + 1, error: new ExaError("missing_result", summary, undefined, requestId) });
     }
     outcomes.push(`${i + 1}: ${summary}`);
-    const heading = link(url, client.redact) || "[URL redacted]";
+    const safeUrl = link(url, client.redact);
+    const heading = safeUrl || "[URL redacted]";
     const notes: Note[] = [{ text: summary }];
     urlPages.forEach(({ page, passages }, j) => {
       if (urlPages.length > 1 || status?.status === "error") notes.push({ text: `Returned result ${j + 1}${status?.status === "error" ? " despite crawler failure" : ""}:` });
       for (const note of notesFor(page, passages, url)) notes.push(note);
     });
+    const firstMeta = urlPages.map(({ page }) => metadata(page, client.redact));
+    const title = detailText(firstMeta.find((entry) => entry.title)?.title, TITLE_CAP);
+    const publishedDate = firstMeta.find((entry) => entry.publishedDate)?.publishedDate;
+    const snippet = detailText(urlPages.flatMap(({ passages }) => passages)[0], SNIPPET_CAP);
+    if (safeUrl) {
+      detailSources.push({
+        url: safeUrl,
+        ...(title ? { title } : {}),
+        ...(publishedDate ? { publishedDate } : {}),
+        status: detailStatus,
+        ...(snippet ? { snippet } : {}),
+      });
+    }
     sources.push({ label: line(safeText(urlPages[0]?.page.title, client.redact)) || heading, heading, notes });
   });
   for (const page of pages[urls.length]) {
     const heading = "Unmatched returned result (not attributed to a requested URL)";
-    sources.push({ label: line(safeText(page.title, client.redact)) || link(page.url, client.redact) || heading, heading, notes: notesFor(page, content(page)) });
+    const passages = content(page);
+    const safeUrl = link(page.url, client.redact) || link(page.id, client.redact);
+    const { title, publishedDate } = metadata(page, client.redact);
+    const cleanTitle = detailText(title, TITLE_CAP);
+    const snippet = detailText(passages[0], SNIPPET_CAP);
+    if (safeUrl) {
+      detailSources.push({
+        url: safeUrl,
+        ...(cleanTitle ? { title: cleanTitle } : {}),
+        ...(publishedDate ? { publishedDate } : {}),
+        status: passages.length > 0 ? "ok" : focus ? "focus_miss" : "empty",
+        ...(snippet ? { snippet } : {}),
+      });
+    }
+    sources.push({ label: line(safeText(page.title, client.redact)) || link(page.url, client.redact) || heading, heading, notes: notesFor(page, passages) });
   }
   const evidence: Evidence = {
     summary: ["Per-URL outcomes (input order)", ...outcomes, ...(errors.length && requestId ? [`Request ID: ${requestId}.`] : [])],
@@ -204,5 +269,5 @@ export async function fetchReport(client: ExaClient, urls: string[], focus: stri
     title: focus ? "Focused highlights" : "Page text",
     sources,
   };
-  return { evidence, errors, failed: !successes };
+  return { evidence, sources: detailSources, errors, failed: !successes };
 }
