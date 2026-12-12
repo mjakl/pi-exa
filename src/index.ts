@@ -3,7 +3,18 @@ import { Type } from "typebox";
 import { describeError, ExaError, invalid, withExa, type ExaClient } from "./client.ts";
 import { evidenceStore } from "./overflow.ts";
 import { clip, line, renderEvidence, type Evidence } from "./report.ts";
-import { fetchReport, searchReport, urlKey } from "./results.ts";
+import { fetchReport, searchReport, urlKey, type ExaSourceDetail } from "./results.ts";
+
+export type { ExaSourceDetail };
+
+export interface ExaToolDetails {
+  version: 1;
+  kind: "search" | "fetch";
+  sources: ExaSourceDetail[];
+  overflowPath?: string;
+  truncated?: boolean;
+  errors?: { index?: number; code: string; status?: number; requestId?: string }[];
+}
 
 const MAX_QUERIES = 4;
 const MAX_URLS = 7;
@@ -73,31 +84,41 @@ function checkAge(maxAgeHours: number | undefined) {
 
 const budgets = { SEARCH: 8000, FETCH: 16000 };
 
-type Report = { evidence: Evidence; errors: { error: ExaError; index?: number }[]; failed: boolean };
+type Report = { evidence: Evidence; sources: ExaSourceDetail[]; errors: { error: ExaError; index?: number }[]; failed: boolean };
 
 async function execute(store: ReturnType<typeof evidenceStore>, kind: keyof typeof budgets, signal: AbortSignal | undefined, prepare: () => (client: ExaClient) => Promise<Report>) {
   const configured = process.env[`PI_EXA_${kind}_CHARS`];
   const n = configured && /^\d+$/.test(configured) ? Number(configured) : 0;
   const budget = n >= 1024 && n <= 64_000 ? n : budgets[kind];
-  let result: Omit<Report, "evidence"> & { text: string };
+  let result: Omit<Report, "evidence"> & { text: string; truncated: boolean; overflowPath?: string };
   try {
     if (signal?.aborted) throw new ExaError("cancelled", "Exa tool cancelled locally.");
     const run = prepare();
     result = await withExa(getAgentDir(), TIMEOUT_MS, signal, async (client, deadline) => {
-      const { evidence, errors, failed } = await run(client);
-      const { text, saveFailed } = await renderEvidence(evidence, budget, (file, usable) =>
+      const { evidence, sources, errors, failed } = await run(client);
+      const { text, saveFailed, truncated, overflowPath } = await renderEvidence(evidence, budget, (file, usable) =>
         store.save(file, (path) => client.redact(path) === path && usable(path), deadline));
       if (saveFailed) errors.push({ error: new ExaError("overflow_save", "Private evidence file unavailable.") });
-      return { text, errors, failed: failed || saveFailed };
+      return { text, sources, errors, failed: failed || saveFailed, truncated, overflowPath };
     });
   } catch (error) {
     const safe = error instanceof ExaError ? error : new ExaError("internal", "Exa tool failed locally.");
-    result = { text: clip(describeError(safe), budget), errors: [{ error: safe }], failed: true };
+    result = { text: clip(describeError(safe), budget), sources: [], errors: [{ error: safe }], failed: true, truncated: false };
   }
+  const details: ExaToolDetails = {
+    version: 1,
+    kind: kind === "SEARCH" ? "search" : "fetch",
+    sources: result.sources,
+    ...(result.overflowPath ? { overflowPath: result.overflowPath } : {}),
+    ...(result.truncated ? { truncated: true } : {}),
+    ...(result.errors.length
+      ? { errors: result.errors.map(({ index, error }) => ({ index, code: error.code, status: error.status, requestId: error.requestId })) }
+      : {}),
+  };
   return {
     content: [{ type: "text" as const, text: result.text }],
     isError: result.failed,
-    details: result.errors.length ? { errors: result.errors.map(({ index, error }) => ({ index, code: error.code, status: error.status, requestId: error.requestId })) } : undefined,
+    details,
   };
 }
 
